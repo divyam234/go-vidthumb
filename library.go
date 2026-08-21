@@ -55,6 +55,7 @@ func ProbeSource(ctx context.Context, src Source) (MediaInfo, error) {
 }
 
 func Generate(ctx context.Context, src Source, outputs OutputPaths, opts Options) (Result, error) {
+	defer releaseUnusedMemory()
 	opts.applyDefaults()
 	if outputs.Dir == "" {
 		outputs.Dir = "out"
@@ -138,6 +139,7 @@ func Generate(ctx context.Context, src Source, outputs OutputPaths, opts Options
 // ExtractThumbnails seeks through src in parallel and returns the raw RGBA
 // thumbnails used to build a sprite. The function does not write files.
 func ExtractThumbnails(ctx context.Context, src Source, opts SpriteOptions, workers int) ([]Thumb, MediaInfo, error) {
+	defer releaseUnusedMemory()
 	if workers <= 0 {
 		workers = 1
 	}
@@ -159,6 +161,7 @@ func ExtractThumbnails(ctx context.Context, src Source, opts SpriteOptions, work
 // GenerateSprite creates only sprite.jpg and sprite.vtt from src. It is the
 // public API for callers that want sprite/thumb generation without preview MP4.
 func GenerateSprite(ctx context.Context, src Source, spritePath, vttPath string, opts SpriteOptions, workers int) (*SpriteResult, MediaInfo, error) {
+	defer releaseUnusedMemory()
 	if spritePath == "" {
 		return nil, MediaInfo{}, errors.New("spritePath is required")
 	}
@@ -192,6 +195,7 @@ func GenerateSprite(ctx context.Context, src Source, spritePath, vttPath string,
 // GeneratePreview creates only preview.mp4 from src. It is the public API for
 // callers that want fast preview-video generation without sprite or pHash work.
 func GeneratePreview(ctx context.Context, src Source, previewPath string, opts PreviewOptions, workers int) (*PreviewResult, MediaInfo, error) {
+	defer releaseUnusedMemory()
 	if previewPath == "" {
 		return nil, MediaInfo{}, errors.New("previewPath is required")
 	}
@@ -217,6 +221,7 @@ func GeneratePreview(ctx context.Context, src Source, previewPath string, opts P
 }
 
 func CopyPreviewSlices(ctx context.Context, src Source, outDir string, opts PreviewOptions, workers int) ([]PreviewPart, MediaInfo, error) {
+	defer releaseUnusedMemory()
 	if outDir == "" {
 		return nil, MediaInfo{}, errors.New("outDir is required")
 	}

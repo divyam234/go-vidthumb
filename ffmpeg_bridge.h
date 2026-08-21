@@ -31,6 +31,7 @@ typedef struct PVPreviewSliceMeta {
 
 void pv_set_log_level(int level);
 int pv_get_log_level(void);
+void pv_release_unused_memory(void);
 int pv_probe(const char *input_path, PVInfo *info);
 const char *pv_last_error(void);
 PVDecoder *pv_decoder_open(const char *input_path);

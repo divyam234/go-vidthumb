@@ -48,6 +48,10 @@ func CurrentLogLevel() LogLevel {
 	return LogLevel(C.pv_get_log_level())
 }
 
+func releaseUnusedMemory() {
+	C.pv_release_unused_memory()
+}
+
 type cDecoder struct{ ptr *C.PVDecoder }
 
 func lastFFErr() string {

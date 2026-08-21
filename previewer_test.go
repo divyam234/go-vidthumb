@@ -736,6 +736,43 @@ func TestRepeatedThumbnailExtractionRSSBounded(t *testing.T) {
 	}
 }
 
+func TestRepeatedPreviewGenerationRSSBounded(t *testing.T) {
+	if os.Getenv("PREVIEWER_STRESS_TEST") != "1" {
+		t.Skip("set PREVIEWER_STRESS_TEST=1 to run RSS stress check")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("RSS check uses /proc")
+	}
+	input := testInputPath(t)
+	iterations := 8
+	if stressInput := os.Getenv("PREVIEWER_STRESS_INPUT"); stressInput != "" {
+		if _, err := os.Stat(stressInput); err != nil {
+			t.Fatalf("stress input: %v", err)
+		}
+		input = stressInput
+		iterations = 2
+	}
+	opts := PreviewOptions{Slices: 8, SliceSeconds: 0.2, Width: 640, FPS: 15}
+	output := filepath.Join(t.TempDir(), "preview.mp4")
+	if _, _, err := GeneratePreviewFromFile(context.Background(), input, output, opts, 2); err != nil {
+		t.Fatalf("warmup preview: %v", err)
+	}
+	runtime.GC()
+	before := currentRSSBytes(t)
+	for i := 0; i < iterations; i++ {
+		if _, _, err := GeneratePreviewFromFile(context.Background(), input, output, opts, 2); err != nil {
+			t.Fatalf("iteration %d preview: %v", i, err)
+		}
+	}
+	runtime.GC()
+	after := currentRSSBytes(t)
+	t.Logf("preview RSS: before=%d after=%d delta=%d input=%s iterations=%d", before, after, int64(after)-int64(before), input, iterations)
+	const maxGrowth = 128 << 20
+	if after > before+maxGrowth {
+		t.Fatalf("preview RSS grew too much: before=%d after=%d delta=%d", before, after, after-before)
+	}
+}
+
 func currentRSSBytes(t *testing.T) uint64 {
 	t.Helper()
 	b, err := os.ReadFile("/proc/self/statm")

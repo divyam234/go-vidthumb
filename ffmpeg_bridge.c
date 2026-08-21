@@ -18,6 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #define MAX_DECODE_PACKETS 4096
 
 static __thread char g_last_error[1024];
@@ -40,6 +44,13 @@ void pv_set_log_level(int level) {
 int pv_get_log_level(void) {
     pv_ffmpeg_init();
     return av_log_get_level();
+}
+
+
+void pv_release_unused_memory(void) {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 static void set_error(const char *fmt, ...) {

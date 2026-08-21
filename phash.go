@@ -49,6 +49,7 @@ func applyPHashDefaults(opts *PHashOptions) {
 // video, builds a montage, and computes the standard 64-bit DCT pHash from the
 // full montage.
 func CalculatePHash(ctx context.Context, src Source, opts PHashOptions, workers int) (*PHashResult, MediaInfo, error) {
+	defer releaseUnusedMemory()
 	if workers <= 0 {
 		workers = 1
 	}
