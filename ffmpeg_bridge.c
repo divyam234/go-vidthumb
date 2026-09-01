@@ -257,7 +257,124 @@ static int scale_frame_to_rgba(PVDecoder *d, AVFrame *src, int target_width, int
     return 0;
 }
 
-static int pv_seek_thumbnail_with_flags(PVDecoder *d, double seconds, int target_width, int sws_flags, int force_even_height, int exact, PVThumb *out) {
+static int crop_scale_frame_to_rgba(PVDecoder *d, AVFrame *src, int target_width, int sws_flags, int force_even_height, const char *crop, PVThumb *out) {
+    if (!crop || crop[0] == '\0') {
+        return scale_frame_to_rgba(d, src, target_width, sws_flags, force_even_height, out);
+    }
+    if (!d || !src || !out) return AVERROR(EINVAL);
+    memset(out, 0, sizeof(*out));
+
+    int src_w = src->width > 0 ? src->width : d->dec->width;
+    int src_h = src->height > 0 ? src->height : d->dec->height;
+    if (src_w <= 0 || src_h <= 0) {
+        set_error("invalid source dimensions %dx%d", src_w, src_h);
+        return AVERROR(EINVAL);
+    }
+    if (target_width <= 0) target_width = 160;
+
+    AVFilterGraph *graph = avfilter_graph_alloc();
+    AVFilterInOut *outputs = avfilter_inout_alloc();
+    AVFilterInOut *inputs = avfilter_inout_alloc();
+    const AVFilter *buffersrc = avfilter_get_by_name("buffer");
+    const AVFilter *buffersink = avfilter_get_by_name("buffersink");
+    AVFilterContext *src_ctx = NULL;
+    AVFilterContext *sink_ctx = NULL;
+    AVFrame *filtered = NULL;
+    int ret = 0;
+    if (!graph || !outputs || !inputs) {
+        set_error("thumbnail crop filter graph allocation failed");
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    if (!buffersrc || !buffersink) {
+        set_error("thumbnail crop filters are not available");
+        ret = AVERROR_FILTER_NOT_FOUND;
+        goto fail;
+    }
+
+    AVRational sar = src->sample_aspect_ratio;
+    if (sar.num <= 0 || sar.den <= 0) sar = (AVRational){1, 1};
+    AVRational tb = d->stream->time_base;
+    if (tb.num <= 0 || tb.den <= 0) tb = (AVRational){1, 1000000};
+    char args[512];
+    snprintf(args, sizeof(args),
+        "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=%d/%d",
+        src_w, src_h, src->format, tb.num, tb.den, sar.num, sar.den);
+    ret = avfilter_graph_create_filter(&src_ctx, buffersrc, "in", args, NULL, graph);
+    if (ret < 0) { set_av_error("thumbnail crop buffer", ret); goto fail; }
+    ret = avfilter_graph_create_filter(&sink_ctx, buffersink, "out", NULL, NULL, graph);
+    if (ret < 0) { set_av_error("thumbnail crop buffersink", ret); goto fail; }
+
+    const char *scale_flags = sws_flags == SWS_BICUBIC ? "bicubic" : "fast_bilinear";
+    const char *height_expr = force_even_height ? "-2" : "-1";
+    char filter_descr[1536];
+    int n = snprintf(filter_descr, sizeof(filter_descr), "crop=%s,scale=%d:%s:flags=%s,format=rgba", crop, target_width, height_expr, scale_flags);
+    if (n < 0 || n >= (int)sizeof(filter_descr)) {
+        set_error("thumbnail crop expression is too long");
+        ret = AVERROR(EINVAL);
+        goto fail;
+    }
+
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = src_ctx;
+    outputs->pad_idx = 0;
+    outputs->next = NULL;
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = sink_ctx;
+    inputs->pad_idx = 0;
+    inputs->next = NULL;
+    if (!outputs->name || !inputs->name) {
+        set_error("thumbnail crop filter endpoint allocation failed");
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    ret = avfilter_graph_parse_ptr(graph, filter_descr, &inputs, &outputs, NULL);
+    if (ret < 0) { set_av_error("thumbnail crop filter parse", ret); goto fail; }
+    ret = avfilter_graph_config(graph, NULL);
+    if (ret < 0) { set_av_error("thumbnail crop filter config", ret); goto fail; }
+
+    filtered = av_frame_alloc();
+    if (!filtered) {
+        set_error("thumbnail crop output frame allocation failed");
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    ret = av_buffersrc_add_frame_flags(src_ctx, src, AV_BUFFERSRC_FLAG_KEEP_REF);
+    if (ret < 0) { set_av_error("thumbnail crop buffersrc", ret); goto fail; }
+    ret = av_buffersink_get_frame(sink_ctx, filtered);
+    if (ret < 0) { set_av_error("thumbnail crop buffersink", ret); goto fail; }
+    if (filtered->format != AV_PIX_FMT_RGBA || filtered->width <= 0 || filtered->height <= 0) {
+        set_error("thumbnail crop returned invalid frame %dx%d format=%d", filtered->width, filtered->height, filtered->format);
+        ret = AVERROR(EINVAL);
+        goto fail;
+    }
+
+    int linesize[4] = {0};
+    uint8_t *dst_data[4] = {0};
+    int buf_size = av_image_alloc(dst_data, linesize, filtered->width, filtered->height, AV_PIX_FMT_RGBA, 1);
+    if (buf_size < 0) { set_av_error("thumbnail crop av_image_alloc", buf_size); ret = buf_size; goto fail; }
+    av_image_copy(dst_data, linesize, (const uint8_t * const *)filtered->data, filtered->linesize, AV_PIX_FMT_RGBA, filtered->width, filtered->height);
+    out->width = filtered->width;
+    out->height = filtered->height;
+    out->stride = linesize[0];
+    out->rgba_size = buf_size;
+    out->rgba = dst_data[0];
+
+    av_frame_free(&filtered);
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    avfilter_graph_free(&graph);
+    return 0;
+
+fail:
+    if (filtered) av_frame_free(&filtered);
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    if (graph) avfilter_graph_free(&graph);
+    return ret < 0 ? ret : AVERROR(EINVAL);
+}
+
+static int pv_seek_thumbnail_with_flags(PVDecoder *d, double seconds, int target_width, int sws_flags, int force_even_height, int exact, const char *crop, PVThumb *out) {
     if (!d || !out) {
         set_error("pv_seek_thumbnail: nil decoder/out");
         return AVERROR(EINVAL);
@@ -298,7 +415,7 @@ static int pv_seek_thumbnail_with_flags(PVDecoder *d, double seconds, int target
         while ((ret = avcodec_receive_frame(d->dec, d->frame)) >= 0) {
             int64_t pts = d->frame->best_effort_timestamp;
             if (!exact || pts == AV_NOPTS_VALUE || pts >= target_ts) {
-                int sr = scale_frame_to_rgba(d, d->frame, target_width, sws_flags, force_even_height, out);
+                int sr = crop_scale_frame_to_rgba(d, d->frame, target_width, sws_flags, force_even_height, crop, out);
                 av_frame_unref(d->frame);
                 av_frame_free(&fallback);
                 return sr;
@@ -320,7 +437,7 @@ static int pv_seek_thumbnail_with_flags(PVDecoder *d, double seconds, int target
     }
 
     if (fallback) {
-        int sr = scale_frame_to_rgba(d, fallback, target_width, sws_flags, force_even_height, out);
+        int sr = crop_scale_frame_to_rgba(d, fallback, target_width, sws_flags, force_even_height, crop, out);
         av_frame_free(&fallback);
         return sr;
     }
@@ -337,19 +454,24 @@ fail:
 }
 
 int pv_seek_thumbnail(PVDecoder *d, double seconds, int target_width, PVThumb *out) {
-    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_FAST_BILINEAR, 0, 1, out);
+    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_FAST_BILINEAR, 0, 1, NULL, out);
 }
 
 int pv_seek_thumbnail_bicubic(PVDecoder *d, double seconds, int target_width, PVThumb *out) {
-    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_BICUBIC, 1, 1, out);
+    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_BICUBIC, 1, 1, NULL, out);
 }
 
 int pv_seek_thumbnail_fast(PVDecoder *d, double seconds, int target_width, PVThumb *out) {
-    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_FAST_BILINEAR, 0, 0, out);
+    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_FAST_BILINEAR, 0, 0, NULL, out);
 }
 
 int pv_seek_thumbnail_fast_bicubic(PVDecoder *d, double seconds, int target_width, PVThumb *out) {
-    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_BICUBIC, 1, 0, out);
+    return pv_seek_thumbnail_with_flags(d, seconds, target_width, SWS_BICUBIC, 1, 0, NULL, out);
+}
+
+int pv_seek_thumbnail_crop(PVDecoder *d, double seconds, int target_width, int bicubic, int fast, const char *crop, PVThumb *out) {
+    int sws_flags = bicubic ? SWS_BICUBIC : SWS_FAST_BILINEAR;
+    return pv_seek_thumbnail_with_flags(d, seconds, target_width, sws_flags, bicubic ? 1 : 0, fast ? 0 : 1, crop, out);
 }
 
 void pv_thumb_free(PVThumb *t) {
@@ -596,105 +718,6 @@ int pv_concat_video_segments(const char *list_path, const char *output_path) {
     return 0;
 }
 
-int pv_remux_file(const char *input_path, const char *output_path) {
-    if (!input_path || !output_path) { set_error("pv_remux_file: nil path"); return AVERROR(EINVAL); }
-    pv_ffmpeg_init();
-
-    AVFormatContext *ifmt = NULL;
-    int ret = avformat_open_input(&ifmt, input_path, NULL, NULL);
-    if (ret < 0) { set_av_error("remux avformat_open_input", ret); return ret; }
-    ret = avformat_find_stream_info(ifmt, NULL);
-    if (ret < 0) { set_av_error("remux avformat_find_stream_info", ret); close_input(&ifmt); return ret; }
-
-    AVFormatContext *ofmt = NULL;
-    int *stream_map = NULL;
-    ret = avformat_alloc_output_context2(&ofmt, NULL, NULL, output_path);
-    if (ret < 0 || !ofmt) {
-        set_av_error("remux avformat_alloc_output_context2", ret);
-        close_input(&ifmt);
-        return ret < 0 ? ret : AVERROR(EINVAL);
-    }
-
-    stream_map = av_malloc_array(ifmt->nb_streams, sizeof(*stream_map));
-    if (!stream_map) { set_error("remux stream map allocation failed"); ret = AVERROR(ENOMEM); goto fail; }
-    for (unsigned int i = 0; i < ifmt->nb_streams; i++) stream_map[i] = -1;
-
-    for (unsigned int i = 0; i < ifmt->nb_streams; i++) {
-        AVStream *in_st = ifmt->streams[i];
-        enum AVMediaType type = in_st->codecpar->codec_type;
-        if (type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO) continue;
-        AVStream *out_st = avformat_new_stream(ofmt, NULL);
-        if (!out_st) { set_error("remux avformat_new_stream failed"); ret = AVERROR(ENOMEM); goto fail; }
-        stream_map[i] = out_st->index;
-        ret = avcodec_parameters_copy(out_st->codecpar, in_st->codecpar);
-        if (ret < 0) { set_av_error("remux avcodec_parameters_copy", ret); goto fail; }
-        out_st->codecpar->codec_tag = 0;
-        out_st->time_base = in_st->time_base;
-        out_st->disposition = in_st->disposition;
-        out_st->avg_frame_rate = in_st->avg_frame_rate;
-        out_st->sample_aspect_ratio = in_st->sample_aspect_ratio;
-        av_dict_copy(&out_st->metadata, in_st->metadata, 0);
-    }
-    if (ofmt->nb_streams == 0) { set_error("remux input has no video or audio streams"); ret = AVERROR_STREAM_NOT_FOUND; goto fail; }
-    av_dict_copy(&ofmt->metadata, ifmt->metadata, 0);
-    if (ifmt->nb_chapters > 0) {
-        ofmt->chapters = av_calloc(ifmt->nb_chapters, sizeof(*ofmt->chapters));
-        if (!ofmt->chapters) { set_error("remux chapter allocation failed"); ret = AVERROR(ENOMEM); goto fail; }
-        ofmt->nb_chapters = ifmt->nb_chapters;
-        for (unsigned int i = 0; i < ifmt->nb_chapters; i++) {
-            AVChapter *in_chapter = ifmt->chapters[i];
-            AVChapter *out_chapter = av_mallocz(sizeof(*out_chapter));
-            if (!out_chapter) { set_error("remux chapter allocation failed"); ret = AVERROR(ENOMEM); goto fail; }
-            out_chapter->id = in_chapter->id;
-            out_chapter->time_base = in_chapter->time_base;
-            out_chapter->start = in_chapter->start;
-            out_chapter->end = in_chapter->end;
-            av_dict_copy(&out_chapter->metadata, in_chapter->metadata, 0);
-            ofmt->chapters[i] = out_chapter;
-        }
-    }
-
-    if (!(ofmt->oformat->flags & AVFMT_NOFILE)) {
-        ret = avio_open(&ofmt->pb, output_path, AVIO_FLAG_WRITE);
-        if (ret < 0) { set_av_error("remux avio_open output", ret); goto fail; }
-    }
-
-    AVDictionary *mux_opts = NULL;
-    av_dict_set(&mux_opts, "movflags", "+faststart", 0);
-    ret = avformat_write_header(ofmt, &mux_opts);
-    av_dict_free(&mux_opts);
-    if (ret < 0) { set_av_error("remux avformat_write_header", ret); goto fail; }
-
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt) { set_error("remux av_packet_alloc failed"); ret = AVERROR(ENOMEM); goto fail; }
-    while ((ret = av_read_frame(ifmt, pkt)) >= 0) {
-        int output_index = stream_map[pkt->stream_index];
-        if (output_index < 0) { av_packet_unref(pkt); continue; }
-        AVStream *in_st = ifmt->streams[pkt->stream_index];
-        AVStream *out_st = ofmt->streams[output_index];
-        av_packet_rescale_ts(pkt, in_st->time_base, out_st->time_base);
-        pkt->stream_index = output_index;
-        pkt->pos = -1;
-        ret = av_interleaved_write_frame(ofmt, pkt);
-        av_packet_unref(pkt);
-        if (ret < 0) { set_av_error("remux av_interleaved_write_frame", ret); av_packet_free(&pkt); goto fail; }
-    }
-    av_packet_free(&pkt);
-    if (ret != AVERROR_EOF) { set_av_error("remux av_read_frame", ret); goto fail; }
-
-    ret = av_write_trailer(ofmt);
-    if (ret < 0) { set_av_error("remux av_write_trailer", ret); goto fail; }
-    av_freep(&stream_map);
-    close_output(&ofmt);
-    close_input(&ifmt);
-    return 0;
-
-fail:
-    av_freep(&stream_map);
-    close_output(&ofmt);
-    close_input(&ifmt);
-    return ret;
-}
 
 
 static const AVCodec *choose_video_encoder(enum AVCodecID *codec_id) {
@@ -769,6 +792,7 @@ static int init_video_filter(
     PVDecoder *dec,
     int target_width,
     AVRational fps,
+    const char *crop,
     AVFilterGraph **graph_out,
     AVFilterContext **src_out,
     AVFilterContext **sink_out,
@@ -778,7 +802,7 @@ static int init_video_filter(
 ) {
     int ret = 0;
     char args[512];
-    char filter_descr[256];
+    char filter_descr[1536];
     const AVFilter *buffersrc = avfilter_get_by_name("buffer");
     const AVFilter *buffersink = avfilter_get_by_name("buffersink");
     AVFilterInOut *outputs = avfilter_inout_alloc();
@@ -814,10 +838,22 @@ static int init_video_filter(
     if (ret < 0) { set_av_error("avfilter_graph_create_filter buffersink", ret); goto fail; }
 
 
-    if (target_width > 0) {
-        snprintf(filter_descr, sizeof(filter_descr), "fps=%d/%d,scale=%d:-2:flags=fast_bilinear,format=yuv420p", fps.num, fps.den, target_width);
+    int filter_len;
+    if (crop && crop[0] != '\0') {
+        if (target_width > 0) {
+            filter_len = snprintf(filter_descr, sizeof(filter_descr), "crop=%s,fps=%d/%d,scale=%d:-2:flags=fast_bilinear,format=yuv420p", crop, fps.num, fps.den, target_width);
+        } else {
+            filter_len = snprintf(filter_descr, sizeof(filter_descr), "crop=%s,fps=%d/%d,scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear,format=yuv420p", crop, fps.num, fps.den);
+        }
+    } else if (target_width > 0) {
+        filter_len = snprintf(filter_descr, sizeof(filter_descr), "fps=%d/%d,scale=%d:-2:flags=fast_bilinear,format=yuv420p", fps.num, fps.den, target_width);
     } else {
-        snprintf(filter_descr, sizeof(filter_descr), "fps=%d/%d,format=yuv420p", fps.num, fps.den);
+        filter_len = snprintf(filter_descr, sizeof(filter_descr), "fps=%d/%d,format=yuv420p", fps.num, fps.den);
+    }
+    if (filter_len < 0 || filter_len >= (int)sizeof(filter_descr)) {
+        set_error("video crop expression is too long");
+        ret = AVERROR(EINVAL);
+        goto fail;
     }
 
     outputs->name = av_strdup("in");
@@ -856,7 +892,7 @@ fail:
     return ret < 0 ? ret : AVERROR(EINVAL);
 }
 
-static int transcode_decoder_to_video(PVDecoder *dec, const char *output_path, int target_width, double target_fps, double start_seconds, double duration_seconds) {
+static int transcode_decoder_to_video(PVDecoder *dec, const char *output_path, int target_width, double target_fps, double start_seconds, double duration_seconds, const char *crop) {
     if (!dec || !output_path) { set_error("transcode_decoder_to_video: nil input"); if (dec) pv_decoder_close(dec); return AVERROR(EINVAL); }
 
     double fps_d = target_fps > 1.0 && target_fps <= 120.0 ? target_fps : stream_fps(dec->stream);
@@ -888,7 +924,7 @@ static int transcode_decoder_to_video(PVDecoder *dec, const char *output_path, i
     AVFilterContext *sink_ctx = NULL;
     int out_w = 0, out_h = 0;
     AVRational sink_tb = (AVRational){1, fps.num > 0 ? fps.num : 30};
-    int ret = init_video_filter(dec, target_width, fps, &filter_graph, &src_ctx, &sink_ctx, &out_w, &out_h, &sink_tb);
+    int ret = init_video_filter(dec, target_width, fps, crop, &filter_graph, &src_ctx, &sink_ctx, &out_w, &out_h, &sink_tb);
     if (ret < 0) { pv_decoder_close(dec); return ret; }
     if (out_w <= 0 || out_h <= 0) { set_error("invalid filter output size %dx%d", out_w, out_h); avfilter_graph_free(&filter_graph); pv_decoder_close(dec); return AVERROR(EINVAL); }
     if (out_w % 2) out_w++;
@@ -1029,14 +1065,18 @@ int pv_transcode_video_resize(const char *input_path, const char *output_path, i
     if (!input_path || !output_path) { set_error("pv_transcode_video_resize: nil path"); return AVERROR(EINVAL); }
     PVDecoder *dec = pv_decoder_open(input_path);
     if (!dec) return AVERROR(EINVAL);
-    return transcode_decoder_to_video(dec, output_path, target_width, 0.0, 0.0, 0.0);
+    return transcode_decoder_to_video(dec, output_path, target_width, 0.0, 0.0, 0.0, NULL);
 }
 
 int pv_transcode_video_slice(const char *input_path, const char *output_path, double start_seconds, double duration_seconds, int target_width, double target_fps) {
+    return pv_transcode_video_slice_crop(input_path, output_path, start_seconds, duration_seconds, target_width, target_fps, NULL);
+}
+
+int pv_transcode_video_slice_crop(const char *input_path, const char *output_path, double start_seconds, double duration_seconds, int target_width, double target_fps, const char *crop) {
     if (!input_path || !output_path) { set_error("pv_transcode_video_slice: nil path"); return AVERROR(EINVAL); }
     PVDecoder *dec = pv_decoder_open(input_path);
     if (!dec) return AVERROR(EINVAL);
-    return transcode_decoder_to_video(dec, output_path, target_width, target_fps, start_seconds, duration_seconds);
+    return transcode_decoder_to_video(dec, output_path, target_width, target_fps, start_seconds, duration_seconds, crop);
 }
 
 int pv_transcode_concat_video(const char *list_path, const char *output_path, int target_width, double target_fps) {
@@ -1050,5 +1090,5 @@ int pv_transcode_concat_video(const char *list_path, const char *output_path, in
     PVDecoder *dec = pv_decoder_open_with_input_format(list_path, concat_fmt, &opts);
     av_dict_free(&opts);
     if (!dec) return AVERROR(EINVAL);
-    return transcode_decoder_to_video(dec, output_path, target_width, target_fps, 0.0, 0.0);
+    return transcode_decoder_to_video(dec, output_path, target_width, target_fps, 0.0, 0.0, NULL);
 }

@@ -27,23 +27,19 @@ The public API is intentionally split into independent pieces:
 | Raw thumbnails only | `ExtractThumbnails`, `ExtractThumbnailsFromFile`, `ExtractThumbnailsFromReadSeeker` |
 | Sprite only | `GenerateSprite`, `GenerateSpriteFromFile`, `GenerateSpriteFromReadSeeker` |
 | Preview only | `GeneratePreview`, `GeneratePreviewFromFile`, `GeneratePreviewFromReadSeeker` |
-| Lossless file remux | `RemuxFromFile` |
 | Preview + sprite convenience flow | `Generate`, `GenerateFromFile`, `GenerateFromReadSeeker` |
 | pHash, API-only | `CalculatePHash`, `CalculatePHashFromFile`, `CalculatePHashFromReadSeeker`, `ComputePHashFromThumbnails` |
 
 pHash is **not** exposed in the CLI and is not coupled to preview/sprite generation. It reuses the thumbnail extraction pipeline with pHash-specific options.
 
-`RemuxFromFile` copies video and audio streams into the output container without
-decoding or re-encoding and enables MP4 faststart. It is equivalent to:
-
-```bash
-ffmpeg -i input.mkv -map 0:v? -map 0:a? -c copy -movflags +faststart output.mp4
-```
-
 `SpriteOptions.OffsetSeconds` and `PreviewOptions.OffsetSeconds` exclude a
 duration from both media edges when selecting frames and preview slices. The
 effective offset is clamped for short media. Sprite VTT cues continue to cover
 the complete media duration, so timeline scrubbing has no gaps.
+
+`SpriteOptions.Crop` and `PreviewOptions.Crop` accept FFmpeg `crop` filter arguments such as
+`iw:ih-140:0:70`. When non-empty, cropping is applied before thumbnail/preview scaling; an
+empty value preserves the existing uncropped path.
 
 ## FFmpeg dependency
 
@@ -115,6 +111,7 @@ Useful flags:
 --no-sprite        # generate only preview.mp4
 --keep-parts       # keep .preview-parts/part_XXXX.mp4 for debugging
 --preview-width 0  # keep source width in final preview
+--crop 'iw:ih-140:0:70' # crop preview and sprite thumbnails before scaling
 -i, --input        # input file
 -o, --out          # output directory
 -j, --workers      # parallel seek workers

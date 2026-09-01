@@ -34,10 +34,13 @@ type Options struct {
 }
 
 type SpriteOptions struct {
-	Enabled     bool
-	Columns     int
-	Rows        int
-	ThumbWidth  int
+	Enabled    bool
+	Columns    int
+	Rows       int
+	ThumbWidth int
+	// Crop contains FFmpeg crop filter arguments (for example "iw:ih-140:0:70").
+	// An empty value leaves the source frame uncropped.
+	Crop        string
 	JPEGQuality int
 	// FastSeek uses the first decodable frame at or before each requested
 	// timestamp instead of decoding forward to the exact timestamp.
@@ -52,6 +55,9 @@ type PreviewOptions struct {
 	Slices       int
 	SliceSeconds float64
 	Width        int
+	// Crop contains FFmpeg crop filter arguments (for example "iw:ih-140:0:70").
+	// An empty value leaves the source video uncropped.
+	Crop string
 	// FPS controls preview output frame rate. Zero preserves source FPS.
 	FPS       float64
 	KeepParts bool

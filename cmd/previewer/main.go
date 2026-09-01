@@ -22,6 +22,7 @@ func main() {
 	input := fs.StringP("input", "i", "", "input media file")
 	outDir := fs.StringP("out", "o", "out", "output directory")
 	workers := fs.IntP("workers", "j", min(max(runtime.NumCPU()/2, 1), 4), "parallel seek workers")
+	crop := fs.String("crop", "", "FFmpeg crop filter arguments applied to preview and sprite thumbnails")
 
 	cols := fs.Int("cols", 8, "sprite columns")
 	rows := fs.Int("rows", 5, "sprite rows")
@@ -62,11 +63,13 @@ func main() {
 	opts.Sprite.Columns = *cols
 	opts.Sprite.Rows = *rows
 	opts.Sprite.ThumbWidth = *thumbWidth
+	opts.Sprite.Crop = *crop
 	opts.Sprite.JPEGQuality = *jpegQuality
 	opts.Preview.Enabled = !*noPreview
 	opts.Preview.Slices = *previewSlices
 	opts.Preview.SliceSeconds = *sliceSeconds
 	opts.Preview.Width = *previewWidth
+	opts.Preview.Crop = *crop
 	opts.Preview.KeepParts = *keepParts
 	opts.Progress = func(e previewer.ProgressEvent) {
 		if e.Total > 1 {

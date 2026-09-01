@@ -102,7 +102,7 @@ func extractPHashThumbnailsFromPath(ctx context.Context, input string, info Medi
 			Bicubic: true,
 		}
 	}
-	return extractThumbnailJobs(ctx, input, jobs, opts.ThumbWidth, workers, nil)
+	return extractThumbnailJobs(ctx, input, jobs, opts.ThumbWidth, "", workers, nil)
 }
 
 // ComputePHashFromThumbnails calculates pHash from already extracted

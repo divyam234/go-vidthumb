@@ -107,36 +107,37 @@ type Thumb struct {
 }
 
 func (d *cDecoder) SeekThumbnail(seconds float64, targetWidth int) (Thumb, error) {
-	return d.seekThumbnail(seconds, targetWidth, false, false)
+	return d.seekThumbnail(seconds, targetWidth, false, false, "")
 }
 
 func (d *cDecoder) SeekThumbnailBicubic(seconds float64, targetWidth int) (Thumb, error) {
-	return d.seekThumbnail(seconds, targetWidth, true, false)
+	return d.seekThumbnail(seconds, targetWidth, true, false, "")
 }
 
 func (d *cDecoder) SeekThumbnailFast(seconds float64, targetWidth int) (Thumb, error) {
-	return d.seekThumbnail(seconds, targetWidth, false, true)
+	return d.seekThumbnail(seconds, targetWidth, false, true, "")
 }
 
 func (d *cDecoder) SeekThumbnailFastBicubic(seconds float64, targetWidth int) (Thumb, error) {
-	return d.seekThumbnail(seconds, targetWidth, true, true)
+	return d.seekThumbnail(seconds, targetWidth, true, true, "")
 }
 
-func (d *cDecoder) seekThumbnail(seconds float64, targetWidth int, bicubic, fast bool) (Thumb, error) {
+func (d *cDecoder) seekThumbnail(seconds float64, targetWidth int, bicubic, fast bool, crop string) (Thumb, error) {
 	var out C.PVThumb
-	var rc C.int
-	if fast {
-		if bicubic {
-			rc = C.pv_seek_thumbnail_fast_bicubic(d.ptr, C.double(seconds), C.int(targetWidth), &out)
-		} else {
-			rc = C.pv_seek_thumbnail_fast(d.ptr, C.double(seconds), C.int(targetWidth), &out)
-		}
-	} else if bicubic {
-		rc = C.pv_seek_thumbnail_bicubic(d.ptr, C.double(seconds), C.int(targetWidth), &out)
-	} else {
-		rc = C.pv_seek_thumbnail(d.ptr, C.double(seconds), C.int(targetWidth), &out)
+	var ccrop *C.char
+	if crop != "" {
+		ccrop = C.CString(crop)
+		defer C.free(unsafe.Pointer(ccrop))
 	}
-	if rc < 0 {
+	bicubicFlag := C.int(0)
+	if bicubic {
+		bicubicFlag = 1
+	}
+	fastFlag := C.int(0)
+	if fast {
+		fastFlag = 1
+	}
+	if rc := C.pv_seek_thumbnail_crop(d.ptr, C.double(seconds), C.int(targetWidth), bicubicFlag, fastFlag, ccrop, &out); rc < 0 {
 		return Thumb{}, fmt.Errorf("seek thumbnail %.3fs failed: %s", seconds, lastFFErr())
 	}
 	defer C.pv_thumb_free(&out)
@@ -191,11 +192,20 @@ func CopyVideoSliceDetailed(input, output string, startSeconds, sliceSeconds flo
 }
 
 func TranscodeVideoSlice(input, output string, startSeconds, durationSeconds float64, targetWidth int, targetFPS float64) error {
+	return transcodeVideoSlice(input, output, startSeconds, durationSeconds, targetWidth, targetFPS, "")
+}
+
+func transcodeVideoSlice(input, output string, startSeconds, durationSeconds float64, targetWidth int, targetFPS float64, crop string) error {
 	cin := C.CString(input)
 	cout := C.CString(output)
 	defer C.free(unsafe.Pointer(cin))
 	defer C.free(unsafe.Pointer(cout))
-	if rc := C.pv_transcode_video_slice(cin, cout, C.double(startSeconds), C.double(durationSeconds), C.int(targetWidth), C.double(targetFPS)); rc < 0 {
+	var ccrop *C.char
+	if crop != "" {
+		ccrop = C.CString(crop)
+		defer C.free(unsafe.Pointer(ccrop))
+	}
+	if rc := C.pv_transcode_video_slice_crop(cin, cout, C.double(startSeconds), C.double(durationSeconds), C.int(targetWidth), C.double(targetFPS), ccrop); rc < 0 {
 		return fmt.Errorf("transcode preview slice %.3fs+%.3fs failed: %s", startSeconds, durationSeconds, lastFFErr())
 	}
 	return nil
@@ -208,17 +218,6 @@ func ConcatVideoSegments(listPath, output string) error {
 	defer C.free(unsafe.Pointer(cout))
 	if rc := C.pv_concat_video_segments(clist, cout); rc < 0 {
 		return fmt.Errorf("concat preview segments failed: %s", lastFFErr())
-	}
-	return nil
-}
-
-func remuxFile(input, output string) error {
-	cin := C.CString(input)
-	cout := C.CString(output)
-	defer C.free(unsafe.Pointer(cin))
-	defer C.free(unsafe.Pointer(cout))
-	if rc := C.pv_remux_file(cin, cout); rc < 0 {
-		return fmt.Errorf("remux file failed: %s", lastFFErr())
 	}
 	return nil
 }

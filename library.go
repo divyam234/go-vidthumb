@@ -347,7 +347,7 @@ func copyPreviewSlicesFromPath(ctx context.Context, input, partsDir string, info
 				if opts.Width > 0 && info.Width > 0 && opts.Width < info.Width {
 					targetWidth = opts.Width
 				}
-				err := TranscodeVideoSlice(input, j.Path, j.Start, sliceSeconds, targetWidth, previewFPS(info.FPS, opts.FPS))
+				err := transcodeVideoSlice(input, j.Path, j.Start, sliceSeconds, targetWidth, previewFPS(info.FPS, opts.FPS), opts.Crop)
 				if err != nil {
 					resCh <- previewJobResult{Index: j.Index, Err: fmt.Errorf("preview worker %d part %d: %w", id, j.Index, err)}
 					continue
@@ -464,10 +464,10 @@ func extractThumbnailsFromPath(ctx context.Context, input string, info MediaInfo
 		jobs[i] = thumbJob{Index: i, At: at, Start: st, End: en, Fast: opts.FastSeek}
 	}
 
-	return extractThumbnailJobs(ctx, input, jobs, opts.ThumbWidth, workers, progress)
+	return extractThumbnailJobs(ctx, input, jobs, opts.ThumbWidth, opts.Crop, workers, progress)
 }
 
-func extractThumbnailJobs(ctx context.Context, input string, jobs []thumbJob, thumbWidth, workers int, progress func(ProgressEvent)) ([]Thumb, error) {
+func extractThumbnailJobs(ctx context.Context, input string, jobs []thumbJob, thumbWidth int, crop string, workers int, progress func(ProgressEvent)) ([]Thumb, error) {
 	total := len(jobs)
 	if total == 0 {
 		return nil, errors.New("no thumbnail jobs")
@@ -505,19 +505,7 @@ func extractThumbnailJobs(ctx context.Context, input string, jobs []thumbJob, th
 					resCh <- thumbResult{Err: err}
 					continue
 				}
-				var th Thumb
-				var err error
-				if j.Fast {
-					if j.Bicubic {
-						th, err = dec.SeekThumbnailFastBicubic(j.At, thumbWidth)
-					} else {
-						th, err = dec.SeekThumbnailFast(j.At, thumbWidth)
-					}
-				} else if j.Bicubic {
-					th, err = dec.SeekThumbnailBicubic(j.At, thumbWidth)
-				} else {
-					th, err = dec.SeekThumbnail(j.At, thumbWidth)
-				}
+				th, err := dec.seekThumbnail(j.At, thumbWidth, j.Bicubic, j.Fast, crop)
 				if err != nil {
 					resCh <- thumbResult{Err: fmt.Errorf("worker %d index %d: %w", id, j.Index, err)}
 					continue
