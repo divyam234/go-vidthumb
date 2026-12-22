@@ -1,20 +1,38 @@
 package previewer
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"image"
-	"image/draw"
+	"image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/disintegration/imaging"
 )
+
+func workerThreadBudget(workers int) int {
+	if workers <= 0 {
+		workers = 1
+	}
+	cpus := runtime.NumCPU()
+	if cpus < 1 {
+		cpus = 1
+	}
+	t := cpus / workers
+	if t < 1 {
+		t = 1
+	}
+	if t > 8 {
+		t = 8
+	}
+	return t
+}
 
 type thumbJob struct {
 	Index   int
@@ -248,7 +266,7 @@ func CopyPreviewSlices(ctx context.Context, src Source, outDir string, opts Prev
 	if err != nil {
 		return nil, MediaInfo{}, err
 	}
-	parts, err := copyPreviewSlicesFromPath(ctx, prepared.path, outDir, info, opts, workers, nil)
+	parts, err := copyPreviewSlicesFromPath(ctx, prepared.path, outDir, info, opts, workers, true, nil)
 	return parts, info, err
 }
 
@@ -278,7 +296,7 @@ func generatePreviewFromPath(ctx context.Context, input, output string, info Med
 		defer os.RemoveAll(partsDir)
 	}
 
-	parts, err := copyPreviewSlicesFromPath(ctx, input, partsDir, info, opts, workers, progress)
+	parts, err := copyPreviewSlicesFromPath(ctx, input, partsDir, info, opts, workers, opts.KeepParts, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +317,7 @@ func generatePreviewFromPath(ctx context.Context, input, output string, info Med
 	return &PreviewResult{PreviewPath: output, Parts: parts}, nil
 }
 
-func copyPreviewSlicesFromPath(ctx context.Context, input, partsDir string, info MediaInfo, opts PreviewOptions, workers int, progress func(ProgressEvent)) ([]PreviewPart, error) {
+func copyPreviewSlicesFromPath(ctx context.Context, input, partsDir string, info MediaInfo, opts PreviewOptions, workers int, faststart bool, progress func(ProgressEvent)) ([]PreviewPart, error) {
 	if info.Duration <= 0 {
 		return nil, errors.New("input duration is unknown; cannot distribute preview slices")
 	}
@@ -326,6 +344,12 @@ func copyPreviewSlicesFromPath(ctx context.Context, input, partsDir string, info
 		workers = 1
 	}
 
+	targetWidth := 0
+	if opts.Width > 0 && info.Width > 0 && opts.Width < info.Width {
+		targetWidth = opts.Width
+	}
+	fps := previewFPS(info.FPS, opts.FPS)
+
 	jobCh := make(chan previewJob, len(jobs))
 	for _, j := range jobs {
 		jobCh <- j
@@ -338,16 +362,18 @@ func copyPreviewSlicesFromPath(ctx context.Context, input, partsDir string, info
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
+			dec, err := openDecoderWithThreads(input, workerThreadBudget(workers))
+			if err != nil {
+				resCh <- previewJobResult{Err: fmt.Errorf("preview worker %d: %w", id, err)}
+				return
+			}
+			defer dec.Close()
 			for j := range jobCh {
 				if err := checkContext(ctx); err != nil {
 					resCh <- previewJobResult{Index: j.Index, Err: err}
 					continue
 				}
-				targetWidth := 0
-				if opts.Width > 0 && info.Width > 0 && opts.Width < info.Width {
-					targetWidth = opts.Width
-				}
-				err := transcodeVideoSlice(input, j.Path, j.Start, sliceSeconds, targetWidth, previewFPS(info.FPS, opts.FPS), opts.Crop)
+				err := dec.transcodeVideoSlice(j.Path, j.Start, sliceSeconds, targetWidth, fps, opts.Crop, faststart, 0)
 				if err != nil {
 					resCh <- previewJobResult{Index: j.Index, Err: fmt.Errorf("preview worker %d part %d: %w", id, j.Index, err)}
 					continue
@@ -482,25 +508,25 @@ func extractThumbnailJobs(ctx context.Context, input string, jobs []thumbJob, th
 		workers = 1
 	}
 
-	jobCh := make(chan thumbJob, total)
-	for _, j := range jobs {
-		jobCh <- j
-	}
-	close(jobCh)
-
 	resCh := make(chan thumbResult, total)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
+		startIdx := w * total / workers
+		endIdx := (w + 1) * total / workers
+		if startIdx >= endIdx {
+			continue
+		}
+		chunk := jobs[startIdx:endIdx]
 		wg.Add(1)
-		go func(id int) {
+		go func(id int, chunk []thumbJob) {
 			defer wg.Done()
-			dec, err := openDecoder(input)
+			dec, err := openDecoderWithThreads(input, 1)
 			if err != nil {
 				resCh <- thumbResult{Err: fmt.Errorf("worker %d: %w", id, err)}
 				return
 			}
 			defer dec.Close()
-			for j := range jobCh {
+			for _, j := range chunk {
 				if err := checkContext(ctx); err != nil {
 					resCh <- thumbResult{Err: err}
 					continue
@@ -515,7 +541,7 @@ func extractThumbnailJobs(ctx context.Context, input string, jobs []thumbJob, th
 				th.End = j.End
 				resCh <- thumbResult{Thumb: th}
 			}
-		}(w)
+		}(w, chunk)
 	}
 
 	go func() {
@@ -581,27 +607,42 @@ func WriteSpriteJPEG(path string, thumbs []Thumb, cols int, quality int) error {
 	rows := int(math.Ceil(float64(len(thumbs)) / float64(cols)))
 	sprite := image.NewRGBA(image.Rect(0, 0, cols*cellW, rows*cellH))
 
+	rowBytes := cellW * 4
 	for _, t := range thumbs {
 		if t.Width != cellW || t.Height != cellH {
 			return errors.New("thumbnail sizes do not match")
 		}
-		if len(t.RGBA) < t.Width*t.Height*4 {
+		if len(t.RGBA) < rowBytes*cellH {
 			return errors.New("thumbnail RGBA buffer too small")
-		}
-		img := &image.RGBA{
-			Pix:    t.RGBA[:t.Width*t.Height*4],
-			Stride: t.Width * 4,
-			Rect:   image.Rect(0, 0, t.Width, t.Height),
 		}
 		x := (t.Index % cols) * cellW
 		y := (t.Index / cols) * cellH
-		draw.Draw(sprite, image.Rect(x, y, x+t.Width, y+t.Height), img, image.Point{}, draw.Src)
+		dstOff := y*sprite.Stride + x*4
+		srcOff := 0
+		for row := 0; row < cellH; row++ {
+			copy(sprite.Pix[dstOff:dstOff+rowBytes], t.RGBA[srcOff:srcOff+rowBytes])
+			dstOff += sprite.Stride
+			srcOff += rowBytes
+		}
 	}
 
 	if quality <= 0 || quality > 100 {
 		quality = 82
 	}
-	return imaging.Save(sprite, path, imaging.JPEGQuality(quality))
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 64*1024)
+	if err := jpeg.Encode(bw, sprite, &jpeg.Options{Quality: quality}); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func WriteVTT(path, spriteName string, thumbs []Thumb, cols int) error {
@@ -610,6 +651,7 @@ func WriteVTT(path, spriteName string, thumbs []Thumb, cols int) error {
 	}
 	cellW, cellH := thumbs[0].Width, thumbs[0].Height
 	var b strings.Builder
+	b.Grow(len(thumbs)*64 + 16)
 	b.WriteString("WEBVTT\n\n")
 	for _, t := range thumbs {
 		x := (t.Index % cols) * cellW
@@ -617,8 +659,8 @@ func WriteVTT(path, spriteName string, thumbs []Thumb, cols int) error {
 		b.WriteString(FormatVTTTime(t.Start))
 		b.WriteString(" --> ")
 		b.WriteString(FormatVTTTime(t.End))
-		b.WriteString("\n")
-		b.WriteString(fmt.Sprintf("%s#xywh=%d,%d,%d,%d\n\n", spriteName, x, y, cellW, cellH))
+		b.WriteByte('\n')
+		fmt.Fprintf(&b, "%s#xywh=%d,%d,%d,%d\n\n", spriteName, x, y, cellW, cellH)
 	}
 	return os.WriteFile(path, []byte(b.String()), 0644)
 }

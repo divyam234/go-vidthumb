@@ -81,9 +81,13 @@ func Probe(input string) (MediaInfo, error) {
 }
 
 func openDecoder(input string) (*cDecoder, error) {
+	return openDecoderWithThreads(input, 0)
+}
+
+func openDecoderWithThreads(input string, threads int) (*cDecoder, error) {
 	cin := C.CString(input)
 	defer C.free(unsafe.Pointer(cin))
-	ptr := C.pv_decoder_open(cin)
+	ptr := C.pv_decoder_open_threads(cin, C.int(threads))
 	if ptr == nil {
 		return nil, fmt.Errorf("open decoder failed: %s", lastFFErr())
 	}
@@ -137,24 +141,26 @@ func (d *cDecoder) seekThumbnail(seconds float64, targetWidth int, bicubic, fast
 	if fast {
 		fastFlag = 1
 	}
-	if rc := C.pv_seek_thumbnail_crop(d.ptr, C.double(seconds), C.int(targetWidth), bicubicFlag, fastFlag, ccrop, &out); rc < 0 {
+	if rc := C.pv_seek_thumbnail_crop_borrowed(d.ptr, C.double(seconds), C.int(targetWidth), bicubicFlag, fastFlag, ccrop, &out); rc < 0 {
 		return Thumb{}, fmt.Errorf("seek thumbnail %.3fs failed: %s", seconds, lastFFErr())
 	}
-	defer C.pv_thumb_free(&out)
 
-	if out.rgba == nil || out.width <= 0 || out.height <= 0 || out.stride <= 0 {
+	if out.rgba == nil || out.width <= 0 || out.height <= 0 || out.stride <= 0 || out.rgba_size <= 0 {
 		return Thumb{}, fmt.Errorf("seek thumbnail %.3fs returned empty image", seconds)
 	}
 
 	width := int(out.width)
 	height := int(out.height)
 	stride := int(out.stride)
-	raw := C.GoBytes(unsafe.Pointer(out.rgba), C.int(out.rgba_size))
-
-	// av_image_alloc may include padding. Compact to Go image.RGBA stride width*4.
-	compact := make([]byte, width*height*4)
-	for y := 0; y < height; y++ {
-		copy(compact[y*width*4:(y+1)*width*4], raw[y*stride:y*stride+width*4])
+	rowBytes := width * 4
+	compact := make([]byte, rowBytes*height)
+	src := unsafe.Slice((*byte)(unsafe.Pointer(out.rgba)), int(out.rgba_size))
+	if stride == rowBytes {
+		copy(compact, src[:len(compact)])
+	} else {
+		for y := 0; y < height; y++ {
+			copy(compact[y*rowBytes:(y+1)*rowBytes], src[y*stride:y*stride+rowBytes])
+		}
 	}
 
 	return Thumb{Width: width, Height: height, RGBA: compact}, nil
@@ -206,6 +212,24 @@ func transcodeVideoSlice(input, output string, startSeconds, durationSeconds flo
 		defer C.free(unsafe.Pointer(ccrop))
 	}
 	if rc := C.pv_transcode_video_slice_crop(cin, cout, C.double(startSeconds), C.double(durationSeconds), C.int(targetWidth), C.double(targetFPS), ccrop); rc < 0 {
+		return fmt.Errorf("transcode preview slice %.3fs+%.3fs failed: %s", startSeconds, durationSeconds, lastFFErr())
+	}
+	return nil
+}
+
+func (d *cDecoder) transcodeVideoSlice(output string, startSeconds, durationSeconds float64, targetWidth int, targetFPS float64, crop string, faststart bool, encThreads int) error {
+	cout := C.CString(output)
+	defer C.free(unsafe.Pointer(cout))
+	var ccrop *C.char
+	if crop != "" {
+		ccrop = C.CString(crop)
+		defer C.free(unsafe.Pointer(ccrop))
+	}
+	fsFlag := C.int(0)
+	if faststart {
+		fsFlag = 1
+	}
+	if rc := C.pv_transcode_video_slice_decoder(d.ptr, cout, C.double(startSeconds), C.double(durationSeconds), C.int(targetWidth), C.double(targetFPS), ccrop, fsFlag, C.int(encThreads)); rc < 0 {
 		return fmt.Errorf("transcode preview slice %.3fs+%.3fs failed: %s", startSeconds, durationSeconds, lastFFErr())
 	}
 	return nil
